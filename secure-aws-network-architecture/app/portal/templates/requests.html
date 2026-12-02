@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% set active = "requests" %}
+{% block content %}
+<h1>Service requests</h1>
+<p class="sub">Filter, open and add requests.</p>
+<section class="cols">
+  <div class="panel wide">
+    <form method="get" action="/requests" class="filter">
+      <label for="status">Status</label>
+      <select id="status" name="status">
+        <option value="">Any</option>
+        {% for s in ["open", "in_progress", "resolved", "closed", "rejected"] %}
+        <option value="{{ s }}" {{ "selected" if status == s }}>{{ s|replace('_', ' ') }}</option>
+        {% endfor %}
+      </select>
+      <button class="btn2" type="submit">Apply</button>
+    </form>
+    <table>
+      <tr><th>#</th><th>Branch</th><th>Title</th><th>Priority</th><th>Status</th><th>Updated (UTC)</th></tr>
+      {% for r in requests %}
+      <tr><td>{{ r.request_id }}</td><td>{{ r.branch }}</td><td>{{ r.title }}</td>
+          <td><span class="chip {{ r.priority }}">{{ r.priority }}</span></td>
+          <td><span class="chip {{ r.status }}">{{ r.status|replace('_', ' ') }}</span></td>
+          <td>{{ r.updated_at }}</td></tr>
+      {% else %}
+      <tr><td colspan="6">No requests match this filter.</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+  <div class="panel">
+    <h2>New request</h2>
+    <form id="new-request">
+      <label for="branch_id">Branch</label>
+      <select id="branch_id" name="branch_id">
+        {% for b in branches %}<option value="{{ b.branch_id }}">{{ b.name }}</option>{% endfor %}
+      </select>
+      <label for="title">Title</label>
+      <input id="title" name="title" maxlength="120" required placeholder="Short summary of the problem">
+      <label for="priority">Priority</label>
+      <select id="priority" name="priority">
+        <option value="low">Low</option><option value="medium" selected>Medium</option><option value="high">High</option>
+      </select>
+      <label for="description">Description</label>
+      <textarea id="description" name="description" rows="4" maxlength="2000" placeholder="What happened, when and who is affected"></textarea>
+      <button class="btn" type="submit">Submit request</button>
+      <p id="form-message" role="status"></p>
+    </form>
+    <p class="note">New requests and status changes are accepted only from the office network or the company VPN. From outside you can only view requests.</p>
+  </div>
+</section>
+<script src="/static/portal.js"></script>
+{% endblock %}

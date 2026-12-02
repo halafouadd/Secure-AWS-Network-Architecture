@@ -1,0 +1,221 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  DEPI Project 2 - Stack 2 of 5 - Monitoring. Log and evidence buckets, VPC Flow
+  Logs, Athena workgroup and table, CloudWatch metric filters, alarm and SNS
+  email. Owner - Member 5.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Address that receives alarm emails (confirm the subscription email from AWS).
+  EnableCloudWatchFlowLogs:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Send VPC-A Flow Logs to CloudWatch Logs as well (needed for the alarm). This uses the
+      Learner Lab LabRole. Set to false if the lab does not allow it. The Athena path still works.
+
+Conditions:
+  CwFlowLogs: !Equals [!Ref EnableCloudWatchFlowLogs, 'true']
+
+Resources:
+  # ---------- Buckets ----------
+  LogBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub depi-p2-logs-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expire-30-days, Status: Enabled, ExpirationInDays: 30}
+      Tags: [{Key: Project, Value: DEPI-P2}]
+  LogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: FlowLogDeliveryWrite
+            Effect: Allow
+            Principal: {Service: delivery.logs.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub ${LogBucket.Arn}/flow-logs/AWSLogs/${AWS::AccountId}/*
+            Condition:
+              StringEquals: {'s3:x-amz-acl': bucket-owner-full-control}
+          - Sid: FlowLogDeliveryAclCheck
+            Effect: Allow
+            Principal: {Service: delivery.logs.amazonaws.com}
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt LogBucket.Arn
+          - Sid: DenyPlainHttp
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt LogBucket.Arn, !Sub '${LogBucket.Arn}/*']
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub depi-p2-evidence-${AWS::AccountId}
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      Tags: [{Key: Project, Value: DEPI-P2}]
+
+  # ---------- Flow Logs to S3 for every VPC of the network-core stack ----------
+  FlowLogA:
+    Type: AWS::EC2::FlowLog
+    DependsOn: LogBucketPolicy
+    Properties:
+      ResourceType: VPC
+      ResourceId: !ImportValue depi-p2-VpcAId
+      TrafficType: ALL
+      LogDestinationType: s3
+      LogDestination: !Sub ${LogBucket.Arn}/flow-logs/
+  FlowLogB:
+    Type: AWS::EC2::FlowLog
+    DependsOn: LogBucketPolicy
+    Properties:
+      ResourceType: VPC
+      ResourceId: !ImportValue depi-p2-VpcBId
+      TrafficType: ALL
+      LogDestinationType: s3
+      LogDestination: !Sub ${LogBucket.Arn}/flow-logs/
+  FlowLogS:
+    Type: AWS::EC2::FlowLog
+    DependsOn: LogBucketPolicy
+    Properties:
+      ResourceType: VPC
+      ResourceId: !ImportValue depi-p2-VpcSId
+      TrafficType: ALL
+      LogDestinationType: s3
+      LogDestination: !Sub ${LogBucket.Arn}/flow-logs/
+
+  # ---------- Near real time path: VPC-A Flow Logs -> CloudWatch Logs -> metric -> alarm -> email ----------
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CwFlowLogs
+    Properties:
+      LogGroupName: /depi-p2/vpc-a/flow-logs
+      RetentionInDays: 7
+  FlowLogACloudWatch:
+    Type: AWS::EC2::FlowLog
+    Condition: CwFlowLogs
+    Properties:
+      ResourceType: VPC
+      ResourceId: !ImportValue depi-p2-VpcAId
+      TrafficType: REJECT
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      MaxAggregationInterval: 60
+  RejectFilterAppA:
+    Type: AWS::Logs::MetricFilter
+    Condition: CwFlowLogs
+    Properties:
+      LogGroupName: !Ref FlowLogGroup
+      FilterPattern: '[version, account, eni, source="10.0.10.*", destination, srcport, destport, protocol, packets, bytes, start, end, action="REJECT", status]'
+      MetricTransformations:
+        - {MetricNamespace: DEPI-P2, MetricName: RejectedFromAppTier, MetricValue: '1', DefaultValue: 0}
+  RejectFilterAppB:
+    Type: AWS::Logs::MetricFilter
+    Condition: CwFlowLogs
+    Properties:
+      LogGroupName: !Ref FlowLogGroup
+      FilterPattern: '[version, account, eni, source="10.0.11.*", destination, srcport, destport, protocol, packets, bytes, start, end, action="REJECT", status]'
+      MetricTransformations:
+        - {MetricNamespace: DEPI-P2, MetricName: RejectedFromAppTier, MetricValue: '1'}
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: depi-p2-alerts
+      Subscription:
+        - {Protocol: email, Endpoint: !Ref AlertEmail}
+  RejectAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: depi-p2-RejectedFromAppTier
+      AlarmDescription: An app host is sending traffic that the firewall rejects (possible scan or compromise). See the IR runbook.
+      Namespace: DEPI-P2
+      MetricName: RejectedFromAppTier
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 50
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # ---------- Athena over the Flow Logs in S3 ----------
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: depi-p2
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        BytesScannedCutoffPerQuery: 1073741824
+        ResultConfiguration:
+          OutputLocation: !Sub s3://${LogBucket}/athena-results/
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: {Name: depi_p2_logs, Description: DEPI Project 2 network logs}
+  FlowLogTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref GlueDatabase
+      TableInput:
+        Name: flow_logs
+        TableType: EXTERNAL_TABLE
+        PartitionKeys:
+          - {Name: dt, Type: string}
+        Parameters:
+          skip.header.line.count: '1'
+          projection.enabled: 'true'
+          projection.dt.type: date
+          projection.dt.format: yyyy/MM/dd
+          projection.dt.range: 2026/11/01,NOW
+          projection.dt.interval: '1'
+          projection.dt.interval.unit: DAYS
+          storage.location.template: !Sub 's3://${LogBucket}/flow-logs/AWSLogs/${AWS::AccountId}/vpcflowlogs/${AWS::Region}/${!dt}'
+        StorageDescriptor:
+          Location: !Sub s3://${LogBucket}/flow-logs/AWSLogs/${AWS::AccountId}/vpcflowlogs/${AWS::Region}/
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe
+            Parameters: {field.delim: ' ', serialization.format: ' '}
+          Columns:
+            - {Name: version, Type: int}
+            - {Name: account_id, Type: string}
+            - {Name: interface_id, Type: string}
+            - {Name: srcaddr, Type: string}
+            - {Name: dstaddr, Type: string}
+            - {Name: srcport, Type: int}
+            - {Name: dstport, Type: int}
+            - {Name: protocol, Type: bigint}
+            - {Name: packets, Type: bigint}
+            - {Name: bytes, Type: bigint}
+            - {Name: start, Type: bigint}
+            - {Name: end, Type: bigint}
+            - {Name: action, Type: string}
+            - {Name: log_status, Type: string}
+
+Outputs:
+  LogBucket: {Value: !Ref LogBucket, Export: {Name: depi-p2-LogBucket}}
+  LogBucketArn: {Value: !GetAtt LogBucket.Arn, Export: {Name: depi-p2-LogBucketArn}}
+  EvidenceBucket: {Value: !Ref EvidenceBucket, Export: {Name: depi-p2-EvidenceBucket}}
+  AlertTopicArn: {Value: !Ref AlertTopic, Export: {Name: depi-p2-AlertTopicArn}}
+  AthenaWorkGroup: {Value: !Ref AthenaWorkGroup}

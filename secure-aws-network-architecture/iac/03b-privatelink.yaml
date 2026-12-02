@@ -1,0 +1,172 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  DEPI Project 2 - Optional add-on to stack 3 - Private service access. Provider
+  VPC (VPC-P) that publishes the directory API through AWS PrivateLink, the
+  consumer endpoint in VPC-A and the SSM interface endpoints. Interface endpoints
+  and the NLB are billed per hour, so deploy this for one session and delete it.
+  Owner - Member 2.
+
+Parameters:
+  AmazonLinuxAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  ArtifactBucket:
+    Type: String
+
+Resources:
+  # ---------- VPC-P  Provider  10.4.0.0/16 (no peering, no hub attachment) ----------
+  VpcP:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.4.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: depi-p2-vpc-p}
+        - {Key: Project, Value: DEPI-P2}
+  IgwP:
+    Type: AWS::EC2::InternetGateway
+  IgwPAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref VpcP, InternetGatewayId: !Ref IgwP}
+  SubnetP:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcP
+      CidrBlock: 10.4.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-provider-a}]
+  RtP:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref VpcP}
+  RtPDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwPAttach
+    Properties: {RouteTableId: !Ref RtP, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref IgwP}
+  AssocP:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetP, RouteTableId: !Ref RtP}
+  SgApi:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-directory-api
+      GroupDescription: Directory API host. Reachable only from the NLB inside VPC-P.
+      VpcId: !Ref VpcP
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 10.4.0.0/16, Description: NLB to the API}
+  ApiHost:
+    Type: AWS::EC2::Instance
+    DependsOn: IgwPAttach
+    Properties:
+      ImageId: !Ref AmazonLinuxAmi
+      InstanceType: t3.micro
+      IamInstanceProfile: LabInstanceProfile
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref SubnetP
+          GroupSet: [!Ref SgApi]
+          AssociatePublicIpAddress: true
+      Tags:
+        - {Key: Name, Value: depi-p2-directory-api}
+        - {Key: Project, Value: DEPI-P2}
+        - {Key: Tier, Value: helper}
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash -xe
+          exec > /var/log/api-setup.log 2>&1
+          dnf install -y python3-pip
+          pip3 install "Flask>=3.0,<4" "gunicorn>=22,<24"
+          mkdir -p /opt/directory_api
+          aws s3 cp s3://${ArtifactBucket}/directory_api/app.py /opt/directory_api/app.py --region ${AWS::Region}
+          useradd --system --no-create-home api || true
+          cat > /etc/systemd/system/directory-api.service <<'EOF'
+          [Unit]
+          Description=Branch Directory API
+          After=network-online.target
+          [Service]
+          User=api
+          WorkingDirectory=/opt/directory_api
+          ExecStart=/usr/local/bin/gunicorn --workers 1 --bind 0.0.0.0:8080 app:app
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          systemctl daemon-reload
+          systemctl enable --now directory-api.service
+
+  # ---------- PrivateLink: NLB -> endpoint service -> interface endpoint in VPC-A ----------
+  Nlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: depi-p2-nlb
+      Type: network
+      Scheme: internal
+      Subnets: [!Ref SubnetP]
+  NlbTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: depi-p2-directory
+      VpcId: !Ref VpcP
+      Protocol: TCP
+      Port: 8080
+      TargetType: instance
+      Targets: [{Id: !Ref ApiHost}]
+  NlbListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Nlb
+      Protocol: TCP
+      Port: 80
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref NlbTargetGroup}
+  EndpointService:
+    Type: AWS::EC2::VPCEndpointService
+    Properties:
+      NetworkLoadBalancerArns: [!Ref Nlb]
+      AcceptanceRequired: false
+  DirectoryEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !ImportValue depi-p2-VpcAId
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.vpce.${AWS::Region}.${EndpointService}
+      SubnetIds: [!ImportValue depi-p2-SubnetAppAId]
+      SecurityGroupIds: [!ImportValue depi-p2-SgEndpointId]
+
+  # ---------- SSM interface endpoints: Session Manager without the NAT path ----------
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !ImportValue depi-p2-VpcAId
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssm
+      PrivateDnsEnabled: true
+      SubnetIds: [!ImportValue depi-p2-SubnetAppAId]
+      SecurityGroupIds: [!ImportValue depi-p2-SgEndpointId]
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !ImportValue depi-p2-VpcAId
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssmmessages
+      PrivateDnsEnabled: true
+      SubnetIds: [!ImportValue depi-p2-SubnetAppAId]
+      SecurityGroupIds: [!ImportValue depi-p2-SgEndpointId]
+  Ec2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !ImportValue depi-p2-VpcAId
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ec2messages
+      PrivateDnsEnabled: true
+      SubnetIds: [!ImportValue depi-p2-SubnetAppAId]
+      SecurityGroupIds: [!ImportValue depi-p2-SgEndpointId]
+
+Outputs:
+  DirectoryUrl:
+    Description: Pass this to the app stack as DirectoryUrl (deploy.sh does it for you).
+    Value: !Sub
+      - http://${Dns}
+      - Dns: !Select [1, !Split [':', !Select [0, !GetAtt DirectoryEndpoint.DnsEntries]]]
+  DirectoryApiHostId: {Value: !Ref ApiHost}
+  VpcPId: {Value: !Ref VpcP}

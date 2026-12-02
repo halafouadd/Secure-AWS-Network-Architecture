@@ -1,0 +1,272 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  DEPI Project 2 - Stack 3 of 5 - Application tier. Application Load Balancer,
+  two private app hosts (Nginx + ModSecurity in front of the Flask portal) and a
+  private encrypted RDS MySQL database. Owner - Member 2.
+
+Parameters:
+  AmazonLinuxAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  ArtifactBucket:
+    Type: String
+    Description: Bucket that holds the app code (created and filled by scripts/deploy.sh).
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: Optional ACM certificate (self-signed, see scripts/make_cert.sh). Adds the HTTPS listener and the HTTP to HTTPS redirect.
+  OriginVerifySecret:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional secret header value that CloudFront sends. When set, plain HTTP requests without it are not forwarded.
+
+Conditions:
+  HasCert: !Not [!Equals [!Ref CertificateArn, '']]
+  HasSecret: !Not [!Equals [!Ref OriginVerifySecret, '']]
+
+Resources:
+  # ---------- Database ----------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private database subnets of VPC-A
+      SubnetIds:
+        - !ImportValue depi-p2-SubnetDbAId
+        - !ImportValue depi-p2-SubnetDbBId
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: depi-p2-db
+      Engine: mysql
+      EngineVersion: '8.0'
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: '20'
+      StorageType: gp2
+      StorageEncrypted: true
+      MultiAZ: false                    # Multi-AZ is not supported in Learner Lab. It is the documented production design.
+      PubliclyAccessible: false
+      DBName: depi_app
+      MasterUsername: admin
+      MasterUserPassword: '{{resolve:ssm-secure:/depi-p2/db/master_password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!ImportValue depi-p2-SgDbId]
+      BackupRetentionPeriod: 1
+      DeleteAutomatedBackups: true
+      Tags: [{Key: Project, Value: DEPI-P2}]
+
+  # ---------- App hosts (private subnets, no public IP, no SSH) ----------
+  AppLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: depi-p2-app
+      LaunchTemplateData:
+        ImageId: !Ref AmazonLinuxAmi
+        InstanceType: t3.micro
+        IamInstanceProfile: {Name: LabInstanceProfile}
+        MetadataOptions: {HttpTokens: required}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 8, VolumeType: gp3, Encrypted: true}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash -xe
+            exec > /var/log/portal-setup.log 2>&1
+            REGION=${AWS::Region}
+            DB_HOST=${Database.Endpoint.Address}
+
+            dnf install -y docker python3-pip mariadb105
+            systemctl enable --now docker
+
+            # App code comes from the artifact bucket through the S3 gateway endpoint.
+            mkdir -p /opt/portal
+            aws s3 cp s3://${ArtifactBucket}/portal/ /opt/portal/ --recursive --region $REGION
+            pip3 install -r /opt/portal/requirements.txt
+            curl -sS -o /opt/portal/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+
+            # Passwords are read from Parameter Store (SecureString). They are never in the template or the repo.
+            MASTER_PW=$(aws ssm get-parameter --name /depi-p2/db/master_password --with-decryption --query Parameter.Value --output text --region $REGION)
+            APP_PW=$(aws ssm get-parameter --name /depi-p2/db/app_password --with-decryption --query Parameter.Value --output text --region $REGION)
+            # Set by deploy.sh when the optional PrivateLink add-on is deployed. Empty otherwise.
+            DIRECTORY_URL=$(aws ssm get-parameter --name /depi-p2/app/directory_url --query Parameter.Value --output text --region $REGION 2>/dev/null || true)
+
+            # Create the tables and a least-privilege database user. Safe to run on both hosts.
+            mysql -h $DB_HOST -u admin -p"$MASTER_PW" depi_app < /opt/portal/schema.sql
+            mysql -h $DB_HOST -u admin -p"$MASTER_PW" -e "CREATE USER IF NOT EXISTS 'portal_app'@'%' IDENTIFIED BY '$APP_PW'; GRANT SELECT, INSERT, UPDATE ON depi_app.* TO 'portal_app'@'%';"
+
+            cat > /etc/portal.env <<EOF
+            DB_HOST=$DB_HOST
+            DB_NAME=depi_app
+            DB_USER=portal_app
+            DB_PASSWORD=$APP_PW
+            DB_SSL_CA=/opt/portal/rds-ca.pem
+            DIRECTORY_URL=$DIRECTORY_URL
+            EOF
+            chmod 600 /etc/portal.env
+
+            useradd --system --no-create-home portal || true
+            cat > /etc/systemd/system/portal.service <<'EOF'
+            [Unit]
+            Description=Branch Services Portal (gunicorn)
+            After=network-online.target
+            [Service]
+            User=portal
+            WorkingDirectory=/opt/portal
+            EnvironmentFile=/etc/portal.env
+            ExecStart=/usr/local/bin/gunicorn --workers 2 --bind 127.0.0.1:8000 wsgi:app
+            Restart=always
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            systemctl daemon-reload
+            systemctl enable --now portal.service
+
+            # Nginx with ModSecurity and the OWASP Core Rule Set (open source, Apache 2.0).
+            # It listens on 8080 and forwards clean requests to gunicorn on 127.0.0.1:8000.
+            docker run -d --name waf --restart always --network host \
+              -e BACKEND=http://127.0.0.1:8000 -e PORT=8080 -e BLOCKING_PARANOIA=1 \
+              owasp/modsecurity-crs:nginx
+  AppHostA:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate: {LaunchTemplateId: !Ref AppLaunchTemplate, Version: !GetAtt AppLaunchTemplate.LatestVersionNumber}
+      SubnetId: !ImportValue depi-p2-SubnetAppAId
+      PrivateIpAddress: 10.0.10.25
+      SecurityGroupIds: [!ImportValue depi-p2-SgAppId]
+      Tags:
+        - {Key: Name, Value: depi-p2-app-1}
+        - {Key: Project, Value: DEPI-P2}
+        - {Key: Tier, Value: app}
+  AppHostB:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate: {LaunchTemplateId: !Ref AppLaunchTemplate, Version: !GetAtt AppLaunchTemplate.LatestVersionNumber}
+      SubnetId: !ImportValue depi-p2-SubnetAppBId
+      PrivateIpAddress: 10.0.11.25
+      SecurityGroupIds: [!ImportValue depi-p2-SgAppId]
+      Tags:
+        - {Key: Name, Value: depi-p2-app-2}
+        - {Key: Project, Value: DEPI-P2}
+        - {Key: Tier, Value: app}
+
+  # ---------- Load balancer ----------
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: depi-p2-alb
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - !ImportValue depi-p2-SubnetPublicAId
+        - !ImportValue depi-p2-SubnetPublicBId
+      SecurityGroups: [!ImportValue depi-p2-SgAlbId]
+      LoadBalancerAttributes:
+        - {Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true'}
+      Tags: [{Key: Project, Value: DEPI-P2}]
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: depi-p2-app
+      VpcId: !ImportValue depi-p2-VpcAId
+      Protocol: HTTP
+      Port: 8080
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Targets:
+        - {Id: !Ref AppHostA}
+        - {Id: !Ref AppHostB}
+  HttpListener:
+    # Plain HTTP. What happens to a request depends on the optional parameters:
+    #   certificate set        -> redirect to HTTPS
+    #   only the secret set    -> 403 unless the CloudFront header matches (rule below)
+    #   nothing set (Week 1)   -> forward
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - !If
+          - HasCert
+          - Type: redirect
+            RedirectConfig: {Protocol: HTTPS, Port: '443', StatusCode: HTTP_301}
+          - !If
+            - HasSecret
+            - Type: fixed-response
+              FixedResponseConfig: {StatusCode: '403', ContentType: text/plain, MessageBody: Forbidden}
+            - Type: forward
+              TargetGroupArn: !Ref TargetGroup
+  OriginHeaderRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HasSecret
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig: {HttpHeaderName: X-Origin-Verify, Values: [!Ref OriginVerifySecret]}
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCert
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Protocol: HTTPS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{CertificateArn: !Ref CertificateArn}]
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  # ---------- Alarm and dashboard ----------
+  LatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: depi-p2-ALB-p95-latency
+      AlarmDescription: ALB p95 target response time is above 500 ms (NFR-PRF-01).
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions: [{Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName}]
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0.5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue depi-p2-AlertTopicArn]
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: DEPI-P2-NetOps
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type": "metric", "x": 0, "y": 0, "width": 12, "height": 6, "properties": {
+            "title": "ALB requests and 5xx (count per minute)", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+            "metrics": [["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${Alb.LoadBalancerFullName}"],
+                        [".", "HTTPCode_Target_5XX_Count", ".", "."]]}},
+          {"type": "metric", "x": 12, "y": 0, "width": 12, "height": 6, "properties": {
+            "title": "ALB target response time p95 (seconds, alarm at 0.5)", "region": "${AWS::Region}", "stat": "p95", "period": 60,
+            "metrics": [["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${Alb.LoadBalancerFullName}"]]}},
+          {"type": "metric", "x": 0, "y": 6, "width": 12, "height": 6, "properties": {
+            "title": "Rejected flows from the app tier (alarm at 50 per 5 min)", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+            "metrics": [["DEPI-P2", "RejectedFromAppTier"]]}},
+          {"type": "alarm", "x": 12, "y": 6, "width": 12, "height": 6, "properties": {
+            "title": "Alarms",
+            "alarms": ["arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:depi-p2-RejectedFromAppTier",
+                       "${LatencyAlarm.Arn}"]}}
+        ]}
+
+Outputs:
+  AlbDnsName: {Value: !GetAtt Alb.DNSName, Export: {Name: depi-p2-AlbDnsName}}
+  AlbHostedZoneId: {Value: !GetAtt Alb.CanonicalHostedZoneID, Export: {Name: depi-p2-AlbHostedZoneId}}
+  TargetGroupArn: {Value: !Ref TargetGroup}
+  AppHostAId: {Value: !Ref AppHostA}
+  AppHostBId: {Value: !Ref AppHostB}
+  DbEndpoint: {Value: !GetAtt Database.Endpoint.Address}

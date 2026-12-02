@@ -1,0 +1,374 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  DEPI Project 2 - Stack 4 of 5 - Hybrid connectivity. Simulated office
+  (on-premises) VPC with a strongSwan gateway, and the hub. HubMode tgw builds
+  an AWS Transit Gateway with a Site-to-Site VPN. HubMode transit builds the free
+  fallback, a Linux router in a transit VPC. Run scripts/configure_vpn.py after
+  this stack to finish the tunnels. Owner - Member 3.
+
+Parameters:
+  HubMode:
+    Type: String
+    Default: tgw
+    AllowedValues: [tgw, transit]
+  UbuntuAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id
+  VpnPsk:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    AllowedPattern: '^[A-Za-z0-9]+$'
+    Description: Pre-shared key for the tunnels (deploy.sh reads it from Parameter Store).
+
+Conditions:
+  UseTgw: !Equals [!Ref HubMode, tgw]
+  UseTransit: !Equals [!Ref HubMode, transit]
+
+Resources:
+  # ===================== Simulated office  172.16.0.0/16 =====================
+  VpcO:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 172.16.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: depi-p2-vpc-office}
+        - {Key: Project, Value: DEPI-P2}
+  IgwO:
+    Type: AWS::EC2::InternetGateway
+  IgwOAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref VpcO, InternetGatewayId: !Ref IgwO}
+  SubnetOGateway:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcO
+      CidrBlock: 172.16.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-office-gateway}]
+  SubnetOHosts:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcO
+      CidrBlock: 172.16.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-office-hosts}]
+  RtOGateway:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcO
+      Tags: [{Key: Name, Value: depi-p2-rt-office-gateway}]
+  RtOGatewayDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwOAttach
+    Properties: {RouteTableId: !Ref RtOGateway, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref IgwO}
+  AssocOGateway:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetOGateway, RouteTableId: !Ref RtOGateway}
+  RtOHosts:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcO
+      Tags: [{Key: Name, Value: depi-p2-rt-office-hosts}]
+  RtOHostsDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwOAttach
+    Properties: {RouteTableId: !Ref RtOHosts, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref IgwO}
+  RtOHostsToCloud:
+    # Office hosts send all cloud traffic to the VPN gateway, like a real office router.
+    Type: AWS::EC2::Route
+    Properties: {RouteTableId: !Ref RtOHosts, DestinationCidrBlock: 10.0.0.0/8, InstanceId: !Ref OfficeGateway}
+  AssocOHosts:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetOHosts, RouteTableId: !Ref RtOHosts}
+
+  SgOfficeGateway:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-office-gateway
+      GroupDescription: Office VPN gateway. IKE and IPsec NAT-T from the internet, everything from the office LAN.
+      VpcId: !Ref VpcO
+      SecurityGroupIngress:
+        - {IpProtocol: udp, FromPort: 500, ToPort: 500, CidrIp: 0.0.0.0/0, Description: IKE}
+        - {IpProtocol: udp, FromPort: 4500, ToPort: 4500, CidrIp: 0.0.0.0/0, Description: IPsec NAT-T}
+        - {IpProtocol: '-1', CidrIp: 172.16.0.0/16, Description: Office LAN}
+  SgOfficeHost:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-office-host
+      GroupDescription: Office host. Ping from the cloud networks for tests.
+      VpcId: !Ref VpcO
+      SecurityGroupIngress:
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 10.0.0.0/8, Description: Ping from the cloud side}
+  OfficeGateway:
+    Type: AWS::EC2::Instance
+    DependsOn: IgwOAttach
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.micro
+      IamInstanceProfile: LabInstanceProfile
+      SourceDestCheck: false
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref SubnetOGateway
+          GroupSet: [!Ref SgOfficeGateway]
+          AssociatePublicIpAddress: true
+          PrivateIpAddress: 172.16.0.10
+      Tags:
+        - {Key: Name, Value: depi-p2-office-gateway}
+        - {Key: Project, Value: DEPI-P2}
+        - {Key: Tier, Value: helper}
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -y && apt-get install -y strongswan
+          echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-forward.conf
+          sysctl --system
+  OfficeGatewayEip:
+    Type: AWS::EC2::EIP
+    DependsOn: IgwOAttach
+    Properties:
+      Domain: vpc
+  OfficeGatewayEipAssoc:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt OfficeGatewayEip.AllocationId
+      InstanceId: !Ref OfficeGateway
+  OfficeHost:
+    Type: AWS::EC2::Instance
+    DependsOn: IgwOAttach
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.micro
+      IamInstanceProfile: LabInstanceProfile
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref SubnetOHosts
+          GroupSet: [!Ref SgOfficeHost]
+          AssociatePublicIpAddress: true
+          PrivateIpAddress: 172.16.1.10
+      Tags:
+        - {Key: Name, Value: depi-p2-office-host}
+        - {Key: Project, Value: DEPI-P2}
+        - {Key: Tier, Value: helper}
+  FlowLogO:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref VpcO
+      TrafficType: ALL
+      LogDestinationType: s3
+      LogDestination: !Sub
+        - ${Arn}/flow-logs/
+        - Arn: !ImportValue depi-p2-LogBucketArn
+
+  # ===================== HubMode tgw: Transit Gateway + Site-to-Site VPN =====================
+  Tgw:
+    Type: AWS::EC2::TransitGateway
+    Condition: UseTgw
+    Properties:
+      Description: depi-p2-tgw
+      AmazonSideAsn: 64512
+      DefaultRouteTableAssociation: disable    # nothing can talk until we add a route on purpose
+      DefaultRouteTablePropagation: disable
+      Tags: [{Key: Name, Value: depi-p2-tgw}]
+  TgwAttachA:
+    Type: AWS::EC2::TransitGatewayAttachment
+    Condition: UseTgw
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      VpcId: !ImportValue depi-p2-VpcAId
+      SubnetIds:
+        - !ImportValue depi-p2-SubnetAppAId
+        - !ImportValue depi-p2-SubnetAppBId
+      Tags: [{Key: Name, Value: depi-p2-tgw-attach-vpc-a}]
+  TgwAttachB:
+    Type: AWS::EC2::TransitGatewayAttachment
+    Condition: UseTgw
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      VpcId: !ImportValue depi-p2-VpcBId
+      SubnetIds: [!ImportValue depi-p2-SubnetBId]
+      Tags: [{Key: Name, Value: depi-p2-tgw-attach-vpc-b}]
+  TgwRtProd:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Condition: UseTgw
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      Tags: [{Key: Name, Value: depi-p2-tgw-rt-prod}]
+  TgwRtDev:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Condition: UseTgw
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      Tags: [{Key: Name, Value: depi-p2-tgw-rt-dev}]
+  TgwRtOnprem:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Condition: UseTgw
+    Properties:
+      TransitGatewayId: !Ref Tgw
+      Tags: [{Key: Name, Value: depi-p2-tgw-rt-onprem}]
+  TgwAssocA:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Condition: UseTgw
+    Properties: {TransitGatewayAttachmentId: !Ref TgwAttachA, TransitGatewayRouteTableId: !Ref TgwRtProd}
+  TgwAssocB:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Condition: UseTgw
+    Properties: {TransitGatewayAttachmentId: !Ref TgwAttachB, TransitGatewayRouteTableId: !Ref TgwRtDev}
+  TgwRouteOnpremToA:
+    Type: AWS::EC2::TransitGatewayRoute
+    Condition: UseTgw
+    Properties: {TransitGatewayRouteTableId: !Ref TgwRtOnprem, DestinationCidrBlock: 10.0.0.0/16, TransitGatewayAttachmentId: !Ref TgwAttachA}
+  TgwRouteOnpremToB:
+    Type: AWS::EC2::TransitGatewayRoute
+    Condition: UseTgw
+    Properties: {TransitGatewayRouteTableId: !Ref TgwRtOnprem, DestinationCidrBlock: 10.2.0.0/16, TransitGatewayAttachmentId: !Ref TgwAttachB}
+  # rt-prod and rt-dev get their single route (172.16.0.0/16 -> VPN) from scripts/configure_vpn.py,
+  # because CloudFormation does not return the ID of the VPN attachment.
+  VpcARouteToOffice:
+    Type: AWS::EC2::Route
+    Condition: UseTgw
+    DependsOn: TgwAttachA
+    Properties: {RouteTableId: !ImportValue depi-p2-RtAppId, DestinationCidrBlock: 172.16.0.0/16, TransitGatewayId: !Ref Tgw}
+  VpcBRouteToOffice:
+    Type: AWS::EC2::Route
+    Condition: UseTgw
+    DependsOn: TgwAttachB
+    Properties: {RouteTableId: !ImportValue depi-p2-RtBId, DestinationCidrBlock: 172.16.0.0/16, TransitGatewayId: !Ref Tgw}
+  CustomerGateway:
+    Type: AWS::EC2::CustomerGateway
+    Condition: UseTgw
+    Properties:
+      Type: ipsec.1
+      BgpAsn: 65000
+      IpAddress: !Ref OfficeGatewayEip
+      Tags: [{Key: Name, Value: depi-p2-cgw-office}]
+  VpnConnection:
+    Type: AWS::EC2::VPNConnection
+    Condition: UseTgw
+    DependsOn: [TgwRtOnprem, TgwRtProd, TgwRtDev]   # deleted before the route tables on teardown
+    Properties:
+      Type: ipsec.1
+      CustomerGatewayId: !Ref CustomerGateway
+      TransitGatewayId: !Ref Tgw
+      StaticRoutesOnly: true
+      VpnTunnelOptionsSpecifications:
+        - {PreSharedKey: !Ref VpnPsk}
+        - {PreSharedKey: !Ref VpnPsk}
+      Tags: [{Key: Name, Value: depi-p2-vpn-office}]
+  TunnelAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseTgw
+    Properties:
+      AlarmName: depi-p2-VPN-TunnelDown
+      AlarmDescription: Both VPN tunnels to the office are down.
+      Namespace: AWS/VPN
+      MetricName: TunnelState
+      Dimensions: [{Name: VpnId, Value: !Ref VpnConnection}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue depi-p2-AlertTopicArn]
+
+  # ===================== HubMode transit: free fallback hub (Linux router) =====================
+  VpcT:
+    Type: AWS::EC2::VPC
+    Condition: UseTransit
+    Properties:
+      CidrBlock: 10.3.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: depi-p2-vpc-transit}
+        - {Key: Project, Value: DEPI-P2}
+  IgwT:
+    Type: AWS::EC2::InternetGateway
+    Condition: UseTransit
+  IgwTAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: UseTransit
+    Properties: {VpcId: !Ref VpcT, InternetGatewayId: !Ref IgwT}
+  SubnetT:
+    Type: AWS::EC2::Subnet
+    Condition: UseTransit
+    Properties:
+      VpcId: !Ref VpcT
+      CidrBlock: 10.3.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-transit}]
+  RtT:
+    Type: AWS::EC2::RouteTable
+    Condition: UseTransit
+    Properties: {VpcId: !Ref VpcT}
+  RtTDefault:
+    Type: AWS::EC2::Route
+    Condition: UseTransit
+    DependsOn: IgwTAttach
+    Properties: {RouteTableId: !Ref RtT, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref IgwT}
+  AssocT:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: UseTransit
+    Properties: {SubnetId: !Ref SubnetT, RouteTableId: !Ref RtT}
+  SgTransitRouter:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseTransit
+    Properties:
+      GroupName: depi-p2-sg-transit-router
+      GroupDescription: Transit router. IKE and IPsec NAT-T only.
+      VpcId: !Ref VpcT
+      SecurityGroupIngress:
+        - {IpProtocol: udp, FromPort: 500, ToPort: 500, CidrIp: 0.0.0.0/0, Description: IKE}
+        - {IpProtocol: udp, FromPort: 4500, ToPort: 4500, CidrIp: 0.0.0.0/0, Description: IPsec NAT-T}
+  TransitRouter:
+    Type: AWS::EC2::Instance
+    Condition: UseTransit
+    DependsOn: IgwTAttach
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.micro
+      IamInstanceProfile: LabInstanceProfile
+      SourceDestCheck: false
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref SubnetT
+          GroupSet: [!Ref SgTransitRouter]
+          AssociatePublicIpAddress: true
+      Tags:
+        - {Key: Name, Value: depi-p2-transit-router}
+        - {Key: Project, Value: DEPI-P2}
+        - {Key: Tier, Value: helper}
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -y && apt-get install -y strongswan
+          echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-forward.conf
+          sysctl --system
+  TransitRouterEip:
+    Type: AWS::EC2::EIP
+    Condition: UseTransit
+    DependsOn: IgwTAttach
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref TransitRouter
+
+Outputs:
+  HubMode: {Value: !Ref HubMode}
+  VpcOId: {Value: !Ref VpcO}
+  OfficeGatewayId: {Value: !Ref OfficeGateway}
+  OfficeGatewayPublicIp: {Value: !Ref OfficeGatewayEip}
+  OfficeHostId: {Value: !Ref OfficeHost}
+  TransitGatewayId: {Condition: UseTgw, Value: !Ref Tgw}
+  VpnConnectionId: {Condition: UseTgw, Value: !Ref VpnConnection}
+  TgwRtProdId: {Condition: UseTgw, Value: !Ref TgwRtProd}
+  TgwRtDevId: {Condition: UseTgw, Value: !Ref TgwRtDev}
+  TgwRtOnpremId: {Condition: UseTgw, Value: !Ref TgwRtOnprem}
+  TransitRouterId: {Condition: UseTransit, Value: !Ref TransitRouter}
+  TransitRouterPublicIp: {Condition: UseTransit, Value: !Ref TransitRouterEip}
