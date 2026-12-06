@@ -1,0 +1,4 @@
+# All packages are open source (BSD or MIT licences).
+Flask>=3.0,<4
+gunicorn>=22,<24
+PyMySQL>=1.1,<2

@@ -1,0 +1,293 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  DEPI Project 2 - Stack 5 of 5 - Edge. Private S3 bucket for static content,
+  CloudFront with Origin Access Control, AWS WAF web ACL with logging, and
+  Route 53 health check with failover records. Works in any Region. In us-east-1
+  (Learner Lab) the stack creates the WAF web ACL itself. Elsewhere AWS requires the
+  CloudFront web ACL to live in us-east-1, so deploy.sh creates it there with
+  scripts/cloudfront_waf.py and passes its ARN in ExternalWebAclArn.
+  Owner - Member 4 (Route 53 - Member 1).
+
+Parameters:
+  OriginVerifySecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Secret header value that CloudFront adds to every request to the ALB.
+  EnableWaf:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Attach the AWS WAF web ACL. Set to false between test sessions to save credits (ModSecurity on the hosts stays on).
+  EnableRoute53:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create the hosted zone, health check and failover records (delete within the session).
+  TeamIpCidr:
+    Type: String
+    Default: 127.0.0.1/32
+    Description: Address allowed to send POST and PATCH to /api through CloudFront. The default allows nobody.
+  ExternalWebAclArn:
+    Type: String
+    Default: ''
+    Description: ARN of a CLOUDFRONT web ACL created outside this stack (used when the stack is not in us-east-1).
+  ZoneName:
+    Type: String
+    Default: depi-p2-lab.example
+    Description: Lab DNS name. It is not registered. We query the zone's own name servers with dig.
+
+Conditions:
+  InUsEast1: !Equals [!Ref 'AWS::Region', us-east-1]
+  UseWaf: !And
+    - !Equals [!Ref EnableWaf, 'true']
+    - !Condition InUsEast1
+  UseExternalWaf: !Not [!Equals [!Ref ExternalWebAclArn, '']]
+  UseRoute53: !Equals [!Ref EnableRoute53, 'true']
+
+Resources:
+  # ---------- Static content: private bucket, reachable only through CloudFront ----------
+  StaticBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub depi-p2-static-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      Tags: [{Key: Project, Value: DEPI-P2}]
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: depi-p2-static-oac
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  StaticBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StaticBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: OnlyOurCloudFrontDistribution
+            Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub ${StaticBucket.Arn}/*
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+  # ---------- CloudFront: HTTPS for users with the default certificate (no domain needed) ----------
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: depi-p2 portal
+        HttpVersion: http2
+        PriceClass: PriceClass_100
+        WebACLId: !If [UseWaf, !GetAtt WebAcl.Arn, !If [UseExternalWaf, !Ref ExternalWebAclArn, !Ref 'AWS::NoValue']]
+        Origins:
+          - Id: static-s3
+            DomainName: !GetAtt StaticBucket.RegionalDomainName
+            OriginAccessControlId: !Ref OriginAccessControl
+            S3OriginConfig: {OriginAccessIdentity: ''}
+          - Id: app-alb
+            DomainName: !ImportValue depi-p2-AlbDnsName
+            # No domain is bought, so the ALB has no public certificate. CloudFront reaches it over
+            # HTTP inside AWS. The ALB accepts only CloudFront addresses that send this header.
+            CustomOriginConfig: {OriginProtocolPolicy: http-only, HTTPPort: 80}
+            OriginCustomHeaders:
+              - {HeaderName: X-Origin-Verify, HeaderValue: !Ref OriginVerifySecret}
+        DefaultCacheBehavior:
+          TargetOriginId: app-alb
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # Managed-CachingDisabled
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # Managed-AllViewerExceptHostHeader
+        CacheBehaviors:
+          - PathPattern: /static/*
+            TargetOriginId: static-s3
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6        # Managed-CachingOptimized
+        CustomErrorResponses:
+          # Requests blocked by the WAF get our block page. A failed origin gets the maintenance page.
+          - {ErrorCode: 403, ResponseCode: 403, ResponsePagePath: /static/blocked.html, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 502, ResponseCode: 503, ResponsePagePath: /static/maintenance.html, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 503, ResponseCode: 503, ResponsePagePath: /static/maintenance.html, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 504, ResponseCode: 503, ResponsePagePath: /static/maintenance.html, ErrorCachingMinTTL: 0}
+      Tags: [{Key: Project, Value: DEPI-P2}]
+
+  # ---------- AWS WAF ----------
+  TeamIpSet:
+    Type: AWS::WAFv2::IPSet
+    Condition: UseWaf
+    Properties:
+      Name: depi-p2-team-ips
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV4
+      Addresses: [!Ref TeamIpCidr]
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Condition: UseWaf
+    Properties:
+      Name: depi-p2-web-acl
+      Scope: CLOUDFRONT
+      DefaultAction: {Allow: {}}
+      VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: depi-p2-web-acl}
+      Rules:
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 10
+          OverrideAction: {None: {}}      # change to Count: {} for a first tuning session
+          Statement:
+            ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesCommonRuleSet}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: common}
+        - Name: AWSManagedRulesSQLiRuleSet
+          Priority: 20
+          OverrideAction: {None: {}}
+          Statement:
+            ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesSQLiRuleSet}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: sqli}
+        - Name: AWSManagedRulesKnownBadInputsRuleSet
+          Priority: 30
+          OverrideAction: {None: {}}
+          Statement:
+            ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: bad-inputs}
+        - Name: depi-p2-block-external-writes
+          Priority: 40
+          Action: {Block: {}}
+          Statement:
+            AndStatement:
+              Statements:
+                - ByteMatchStatement:
+                    FieldToMatch: {UriPath: {}}
+                    PositionalConstraint: STARTS_WITH
+                    SearchString: /api/
+                    TextTransformations: [{Priority: 0, Type: LOWERCASE}]
+                - OrStatement:
+                    Statements:
+                      - ByteMatchStatement:
+                          FieldToMatch: {Method: {}}
+                          PositionalConstraint: EXACTLY
+                          SearchString: POST
+                          TextTransformations: [{Priority: 0, Type: NONE}]
+                      - ByteMatchStatement:
+                          FieldToMatch: {Method: {}}
+                          PositionalConstraint: EXACTLY
+                          SearchString: PATCH
+                          TextTransformations: [{Priority: 0, Type: NONE}]
+                - NotStatement:
+                    Statement:
+                      IPSetReferenceStatement: {Arn: !GetAtt TeamIpSet.Arn}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: external-writes}
+        - Name: depi-p2-rate-limit
+          Priority: 50
+          Action:
+            Block:
+              CustomResponse: {ResponseCode: 429}
+          Statement:
+            RateBasedStatement: {Limit: 300, AggregateKeyType: IP}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rate-limit}
+  WafLogBucket:
+    # WAF only delivers to buckets whose name starts with aws-waf-logs-
+    Type: AWS::S3::Bucket
+    Condition: UseWaf
+    Properties:
+      BucketName: !Sub aws-waf-logs-depi-p2-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expire-30-days, Status: Enabled, ExpirationInDays: 30}
+  WafLogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: UseWaf
+    Properties:
+      Bucket: !Ref WafLogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: WafLogDeliveryWrite
+            Effect: Allow
+            Principal: {Service: delivery.logs.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub ${WafLogBucket.Arn}/AWSLogs/${AWS::AccountId}/*
+            Condition:
+              StringEquals: {'s3:x-amz-acl': bucket-owner-full-control}
+          - Sid: WafLogDeliveryAclCheck
+            Effect: Allow
+            Principal: {Service: delivery.logs.amazonaws.com}
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt WafLogBucket.Arn
+  WafLogging:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Condition: UseWaf
+    DependsOn: WafLogBucketPolicy
+    Properties:
+      ResourceArn: !GetAtt WebAcl.Arn
+      LogDestinationConfigs: [!GetAtt WafLogBucket.Arn]
+
+  # ---------- Route 53: health check and failover ----------
+  HostedZone:
+    Type: AWS::Route53::HostedZone
+    Condition: UseRoute53
+    Properties:
+      Name: !Ref ZoneName
+      HostedZoneConfig: {Comment: DEPI Project 2 lab zone (not a registered domain)}
+  PortalHealthCheck:
+    # Checks the app end to end through CloudFront. When the app is down CloudFront answers 503,
+    # so the check fails without opening the ALB to the Route 53 checkers.
+    Type: AWS::Route53::HealthCheck
+    Condition: UseRoute53
+    Properties:
+      HealthCheckConfig:
+        Type: HTTPS
+        FullyQualifiedDomainName: !GetAtt Distribution.DomainName
+        Port: 443
+        ResourcePath: /health
+        RequestInterval: 30
+        FailureThreshold: 3
+      HealthCheckTags: [{Key: Name, Value: depi-p2-portal-health}]
+  PrimaryRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: UseRoute53
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Sub portal.${ZoneName}
+      Type: A
+      SetIdentifier: primary-alb
+      Failover: PRIMARY
+      HealthCheckId: !Ref PortalHealthCheck
+      AliasTarget:
+        DNSName: !ImportValue depi-p2-AlbDnsName
+        HostedZoneId: !ImportValue depi-p2-AlbHostedZoneId
+        EvaluateTargetHealth: false
+  SecondaryRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: UseRoute53
+    Properties:
+      HostedZoneId: !Ref HostedZone
+      Name: !Sub portal.${ZoneName}
+      Type: A
+      SetIdentifier: secondary-cloudfront-maintenance
+      Failover: SECONDARY
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2      # fixed hosted zone ID of CloudFront
+        EvaluateTargetHealth: false
+
+Outputs:
+  CloudFrontDomain: {Value: !GetAtt Distribution.DomainName}
+  DistributionId: {Value: !Ref Distribution}
+  StaticBucket: {Value: !Ref StaticBucket}
+  WafLogBucket: {Condition: UseWaf, Value: !Ref WafLogBucket}
+  HostedZoneId: {Condition: UseRoute53, Value: !Ref HostedZone}
+  NameServers: {Condition: UseRoute53, Value: !Join [' ', !GetAtt HostedZone.NameServers]}

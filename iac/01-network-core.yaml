@@ -1,0 +1,633 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  DEPI Project 2 - Stack 1 of 5 - Network core. VPC-A (three tiers in two AZs),
+  NAT instance, NACLs, security groups, VPC-B (dev spoke), VPC-S (shared
+  services), VPC peering A-S and the S3 gateway endpoint. Owner - Member 1.
+  In AWS Academy Learner Lab it uses the existing LabInstanceProfile. In any other account
+  (InstanceProfileName empty) it creates its own small role for SSM and the app files.
+
+Parameters:
+  UbuntuAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id
+    Description: Ubuntu 22.04 image for the NAT instance and the helper hosts.
+  AlbMode:
+    Type: String
+    Default: open
+    AllowedValues: [open, locked]
+    Description: open = ALB reachable from the internet (Week 1). locked = HTTP only from CloudFront (Week 3).
+  CloudFrontPrefixListId:
+    Type: String
+    Default: pl-3b927c52
+    Description: Managed prefix list com.amazonaws.global.cloudfront.origin-facing (the ID differs per Region, deploy.sh looks it up).
+  TeamCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Source allowed to reach the ALB on HTTPS 443 for direct tests when AlbMode is locked. Use your own IP/32.
+  EnableOpenVpn:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Open UDP 1194 on the NAT instance for the OpenVPN fallback (remote-access VPN).
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: >
+      Existing instance profile to use (Learner Lab - LabInstanceProfile). Leave empty to create
+      one (normal AWS accounts, where LabInstanceProfile does not exist). deploy.sh decides.
+
+Conditions:
+  AlbOpen: !Equals [!Ref AlbMode, open]
+  AlbLocked: !Equals [!Ref AlbMode, locked]
+  OpenVpn: !Equals [!Ref EnableOpenVpn, 'true']
+  CreateRoles: !Equals [!Ref InstanceProfileName, '']
+
+Resources:
+  # ===================== Instance role (only outside Learner Lab) =====================
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      Description: DEPI Project 2 hosts - SSM Session Manager, read the app files and the project parameters
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: depi-p2-instance-least-privilege
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadAppFiles
+                Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket]
+                Resource:
+                  - !Sub arn:aws:s3:::depi-p2-artifacts-${AWS::AccountId}
+                  - !Sub arn:aws:s3:::depi-p2-artifacts-${AWS::AccountId}/*
+              - Sid: ReadProjectParameters
+                Effect: Allow
+                Action: [ssm:GetParameter, ssm:GetParameters]
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depi-p2/*
+              - Sid: DecryptSecureStrings
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals: {'kms:ViaService': !Sub 'ssm.${AWS::Region}.amazonaws.com'}
+      Tags: [{Key: Project, Value: DEPI-P2}]
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: CreateRoles
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ===================== VPC-A  Production app  10.0.0.0/16 =====================
+  VpcA:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: depi-p2-vpc-a}
+        - {Key: Project, Value: DEPI-P2}
+  IgwA:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: depi-p2-igw-a}]
+  IgwAAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref VpcA, InternetGatewayId: !Ref IgwA}
+
+  SubnetPublicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcA
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-public-a}]
+  SubnetPublicB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcA
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-public-b}]
+  SubnetAppA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcA
+      CidrBlock: 10.0.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-app-a}]
+  SubnetAppB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcA
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-app-b}]
+  SubnetDbA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcA
+      CidrBlock: 10.0.20.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-db-a}]
+  SubnetDbB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcA
+      CidrBlock: 10.0.21.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-db-b}]
+
+  # ---------- Route tables: one per tier ----------
+  RtPublic:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcA
+      Tags: [{Key: Name, Value: depi-p2-rt-public}]
+  RtPublicDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAAttach
+    Properties: {RouteTableId: !Ref RtPublic, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref IgwA}
+  RtApp:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcA
+      Tags: [{Key: Name, Value: depi-p2-rt-app}]
+  RtAppDefault:
+    Type: AWS::EC2::Route
+    Properties: {RouteTableId: !Ref RtApp, DestinationCidrBlock: 0.0.0.0/0, InstanceId: !Ref NatInstance}
+  RtDb:
+    # Local route only. The database tier has no path to the internet.
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcA
+      Tags: [{Key: Name, Value: depi-p2-rt-db}]
+  AssocPublicA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetPublicA, RouteTableId: !Ref RtPublic}
+  AssocPublicB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetPublicB, RouteTableId: !Ref RtPublic}
+  AssocAppA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetAppA, RouteTableId: !Ref RtApp}
+  AssocAppB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetAppB, RouteTableId: !Ref RtApp}
+  AssocDbA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetDbA, RouteTableId: !Ref RtDb}
+  AssocDbB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetDbB, RouteTableId: !Ref RtDb}
+
+  # ---------- S3 gateway endpoint (no hourly charge) ----------
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VpcA
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref RtApp]
+
+  # ---------- Security groups (chained: alb -> app -> db) ----------
+  SgAlb:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-alb
+      GroupDescription: Load balancer. The only security group that accepts internet traffic.
+      VpcId: !Ref VpcA
+      Tags: [{Key: Name, Value: depi-p2-sg-alb}]
+  SgAlbHttpOpen:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: AlbOpen
+    Properties: {GroupId: !Ref SgAlb, IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: Week 1 - HTTP from the internet}
+  SgAlbHttpsOpen:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: AlbOpen
+    Properties: {GroupId: !Ref SgAlb, IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: Week 1 - HTTPS from the internet}
+  SgAlbHttpCloudFront:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: AlbLocked
+    Properties: {GroupId: !Ref SgAlb, IpProtocol: tcp, FromPort: 80, ToPort: 80, SourcePrefixListId: !Ref CloudFrontPrefixListId, Description: Week 3 - HTTP only from CloudFront}
+  SgAlbHttpsTeam:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: AlbLocked
+    Properties: {GroupId: !Ref SgAlb, IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref TeamCidr, Description: Week 3 - direct HTTPS tests by the team}
+
+  SgApp:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-app
+      GroupDescription: App hosts. Port 8080 from the ALB, the office and VPN clients only.
+      VpcId: !Ref VpcA
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref SgAlb, Description: ALB to Nginx}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 172.16.0.0/16, Description: Office through the VPN}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 10.100.0.0/22, Description: AWS Client VPN pool}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 10.8.0.0/24, Description: OpenVPN pool (fallback)}
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 172.16.0.0/16, Description: Ping from the office for tests}
+      SecurityGroupEgress:
+        # Outbound is limited on purpose. Anything else is rejected and shows up in the Flow Logs.
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: Package updates and the PrivateLink API}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: AWS APIs and package updates}
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 172.16.0.0/16, Description: Ping to the office for tests}
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 10.1.0.0/16, Description: Ping to VPC-S over the peering for tests}
+      Tags: [{Key: Name, Value: depi-p2-sg-app}]
+  SgAppToDb:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties: {GroupId: !Ref SgApp, IpProtocol: tcp, FromPort: 3306, ToPort: 3306, DestinationSecurityGroupId: !Ref SgDb, Description: App to MySQL}
+
+  SgDb:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-db
+      GroupDescription: Database. MySQL from the app hosts only.
+      VpcId: !Ref VpcA
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3306, ToPort: 3306, SourceSecurityGroupId: !Ref SgApp, Description: App hosts only}
+      SecurityGroupEgress:
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 127.0.0.1/32, Description: Placeholder so that no outbound traffic is allowed}
+      Tags: [{Key: Name, Value: depi-p2-sg-db}]
+
+  SgNat:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-nat
+      GroupDescription: NAT instance. Forwards outbound traffic of the app subnets.
+      VpcId: !Ref VpcA
+      SecurityGroupIngress:
+        - {IpProtocol: '-1', CidrIp: 10.0.10.0/23, Description: Outbound traffic of the app subnets}
+      Tags: [{Key: Name, Value: depi-p2-sg-nat}]
+  SgNatOpenVpn:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: OpenVpn
+    Properties: {GroupId: !Ref SgNat, IpProtocol: udp, FromPort: 1194, ToPort: 1194, CidrIp: 0.0.0.0/0, Description: OpenVPN fallback}
+
+  SgEndpoint:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-endpoint
+      GroupDescription: Interface endpoints (SSM and PrivateLink).
+      VpcId: !Ref VpcA
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 10.0.0.0/16, Description: HTTPS from VPC-A}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 10.0.0.0/16, Description: Directory API through PrivateLink}
+      Tags: [{Key: Name, Value: depi-p2-sg-endpoint}]
+
+  SgIsolation:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-isolation
+      GroupDescription: Incident response. No inbound rules and no usable outbound rule.
+      VpcId: !Ref VpcA
+      SecurityGroupEgress:
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 127.0.0.1/32, Description: Placeholder so that no outbound traffic is allowed}
+      Tags: [{Key: Name, Value: depi-p2-sg-isolation}]
+
+  # ---------- NAT instance (free path instead of a NAT Gateway) ----------
+  NatInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: IgwAAttach
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.micro
+      IamInstanceProfile: !If [CreateRoles, !Ref InstanceProfile, !Ref InstanceProfileName]
+      SourceDestCheck: false
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref SubnetPublicA
+          GroupSet: [!Ref SgNat]
+          AssociatePublicIpAddress: true
+      Tags:
+        - {Key: Name, Value: depi-p2-nat-instance}
+        - {Key: Project, Value: DEPI-P2}
+        - {Key: Tier, Value: public}
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          # Turn this host into a NAT device. The rules are applied by a systemd
+          # unit so they come back after the Learner Lab stops and starts the instance.
+          cat > /usr/local/sbin/nat-setup.sh <<'EOF'
+          #!/bin/bash
+          sysctl -w net.ipv4.ip_forward=1
+          IFACE=$(ip route show default | awk '{print $5; exit}')
+          # Traffic to the office is never translated (it goes through IPsec in the fallback path).
+          iptables -t nat -C POSTROUTING -s 10.0.0.0/16 -d 172.16.0.0/16 -j ACCEPT 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -s 10.0.0.0/16 -d 172.16.0.0/16 -j ACCEPT
+          iptables -t nat -C POSTROUTING -o "$IFACE" -s 10.0.0.0/16 -j MASQUERADE 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -o "$IFACE" -s 10.0.0.0/16 -j MASQUERADE
+          EOF
+          chmod +x /usr/local/sbin/nat-setup.sh
+          cat > /etc/systemd/system/nat-setup.service <<'EOF'
+          [Unit]
+          Description=NAT rules for the app subnets
+          After=network-online.target
+          Wants=network-online.target
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/nat-setup.sh
+          RemainAfterExit=yes
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          systemctl daemon-reload
+          systemctl enable --now nat-setup.service
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: IgwAAttach
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref NatInstance
+
+  # ---------- NACLs: a second, stateless layer per tier ----------
+  NaclPublic:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref VpcA
+      Tags: [{Key: Name, Value: depi-p2-nacl-public}]
+  NaclPublicIn100:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclPublic, RuleNumber: 100, Protocol: 6, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: {From: 80, To: 80}}
+  NaclPublicIn110:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclPublic, RuleNumber: 110, Protocol: 6, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: {From: 443, To: 443}}
+  NaclPublicIn120:
+    # Return traffic for the NAT instance and the ALB
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclPublic, RuleNumber: 120, Protocol: 6, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: {From: 1024, To: 65535}}
+  NaclPublicIn130:
+    # UDP return traffic, OpenVPN 1194 and IPsec NAT-T 4500
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclPublic, RuleNumber: 130, Protocol: 17, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: {From: 1024, To: 65535}}
+  NaclPublicIn140:
+    # IKE for the fallback hub
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclPublic, RuleNumber: 140, Protocol: 17, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: {From: 500, To: 500}}
+  NaclPublicIn150:
+    # Everything from inside VPC-A (app subnets going out through the NAT instance)
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclPublic, RuleNumber: 150, Protocol: -1, RuleAction: allow, CidrBlock: 10.0.0.0/16}
+  NaclPublicIn160:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclPublic, RuleNumber: 160, Protocol: 1, RuleAction: allow, CidrBlock: 0.0.0.0/0, Icmp: {Type: -1, Code: -1}}
+  NaclPublicOut100:
+    # The NAT instance must reach any port on the internet, so inbound is the filter on this tier.
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclPublic, RuleNumber: 100, Protocol: -1, Egress: true, RuleAction: allow, CidrBlock: 0.0.0.0/0}
+  NaclPublicAssocA:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: {SubnetId: !Ref SubnetPublicA, NetworkAclId: !Ref NaclPublic}
+  NaclPublicAssocB:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: {SubnetId: !Ref SubnetPublicB, NetworkAclId: !Ref NaclPublic}
+
+  NaclApp:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref VpcA
+      Tags: [{Key: Name, Value: depi-p2-nacl-app}]
+  NaclAppIn100:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 100, Protocol: 6, RuleAction: allow, CidrBlock: 10.0.0.0/23, PortRange: {From: 8080, To: 8080}}
+  NaclAppIn110:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 110, Protocol: 6, RuleAction: allow, CidrBlock: 172.16.0.0/16, PortRange: {From: 8080, To: 8080}}
+  NaclAppIn120:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 120, Protocol: 6, RuleAction: allow, CidrBlock: 10.100.0.0/22, PortRange: {From: 8080, To: 8080}}
+  NaclAppIn125:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 125, Protocol: 6, RuleAction: allow, CidrBlock: 10.8.0.0/24, PortRange: {From: 8080, To: 8080}}
+  NaclAppIn130:
+    # Return traffic (internet through NAT, database, endpoints)
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 130, Protocol: 6, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: {From: 1024, To: 65535}}
+  NaclAppIn140:
+    # Interface endpoints live in the app subnets
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 140, Protocol: 6, RuleAction: allow, CidrBlock: 10.0.0.0/16, PortRange: {From: 443, To: 443}}
+  NaclAppIn145:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 145, Protocol: 6, RuleAction: allow, CidrBlock: 10.0.0.0/16, PortRange: {From: 80, To: 80}}
+  NaclAppIn150:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 150, Protocol: 1, RuleAction: allow, CidrBlock: 0.0.0.0/0, Icmp: {Type: -1, Code: -1}}
+  NaclAppOut100:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 100, Protocol: 6, Egress: true, RuleAction: allow, CidrBlock: 10.0.20.0/23, PortRange: {From: 3306, To: 3306}}
+  NaclAppOut110:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 110, Protocol: 6, Egress: true, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: {From: 80, To: 80}}
+  NaclAppOut120:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 120, Protocol: 6, Egress: true, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: {From: 443, To: 443}}
+  NaclAppOut130:
+    # Replies to the ALB, the office and VPN clients
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 130, Protocol: 6, Egress: true, RuleAction: allow, CidrBlock: 0.0.0.0/0, PortRange: {From: 1024, To: 65535}}
+  NaclAppOut140:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 140, Protocol: 1, Egress: true, RuleAction: allow, CidrBlock: 0.0.0.0/0, Icmp: {Type: -1, Code: -1}}
+  NaclAppOut150:
+    # Traffic Mirroring (VXLAN) to the capture host in VPC-S
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclApp, RuleNumber: 150, Protocol: 17, Egress: true, RuleAction: allow, CidrBlock: 10.1.0.0/16, PortRange: {From: 4789, To: 4789}}
+  NaclAppAssocA:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: {SubnetId: !Ref SubnetAppA, NetworkAclId: !Ref NaclApp}
+  NaclAppAssocB:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: {SubnetId: !Ref SubnetAppB, NetworkAclId: !Ref NaclApp}
+
+  NaclDb:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref VpcA
+      Tags: [{Key: Name, Value: depi-p2-nacl-db}]
+  NaclDbIn100:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclDb, RuleNumber: 100, Protocol: 6, RuleAction: allow, CidrBlock: 10.0.10.0/23, PortRange: {From: 3306, To: 3306}}
+  NaclDbOut100:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: {NetworkAclId: !Ref NaclDb, RuleNumber: 100, Protocol: 6, Egress: true, RuleAction: allow, CidrBlock: 10.0.10.0/23, PortRange: {From: 1024, To: 65535}}
+  NaclDbAssocA:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: {SubnetId: !Ref SubnetDbA, NetworkAclId: !Ref NaclDb}
+  NaclDbAssocB:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: {SubnetId: !Ref SubnetDbB, NetworkAclId: !Ref NaclDb}
+
+  # ===================== VPC-B  Dev spoke  10.2.0.0/16 =====================
+  VpcB:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.2.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: depi-p2-vpc-b}
+        - {Key: Project, Value: DEPI-P2}
+  IgwB:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: depi-p2-igw-b}]
+  IgwBAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref VpcB, InternetGatewayId: !Ref IgwB}
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcB
+      CidrBlock: 10.2.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-dev-a}]
+  RtB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcB
+      Tags: [{Key: Name, Value: depi-p2-rt-dev}]
+  RtBDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwBAttach
+    Properties: {RouteTableId: !Ref RtB, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref IgwB}
+  AssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref RtB}
+  SgDev:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-dev
+      GroupDescription: Dev test host. Ping from the office only. No inbound from the internet.
+      VpcId: !Ref VpcB
+      SecurityGroupIngress:
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 172.16.0.0/16, Description: Ping from the office}
+      Tags: [{Key: Name, Value: depi-p2-sg-dev}]
+  DevHost:
+    # Helper hosts sit in a public subnet with no inbound rules, so SSM works without another NAT device.
+    Type: AWS::EC2::Instance
+    DependsOn: IgwBAttach
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.micro
+      IamInstanceProfile: !If [CreateRoles, !Ref InstanceProfile, !Ref InstanceProfileName]
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref SubnetB
+          GroupSet: [!Ref SgDev]
+          AssociatePublicIpAddress: true
+          PrivateIpAddress: 10.2.0.15
+      Tags:
+        - {Key: Name, Value: depi-p2-dev-host}
+        - {Key: Project, Value: DEPI-P2}
+        - {Key: Tier, Value: helper}
+
+  # ===================== VPC-S  Shared services  10.1.0.0/16 =====================
+  VpcS:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.1.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: depi-p2-vpc-s}
+        - {Key: Project, Value: DEPI-P2}
+  IgwS:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: depi-p2-igw-s}]
+  IgwSAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref VpcS, InternetGatewayId: !Ref IgwS}
+  SubnetS:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcS
+      CidrBlock: 10.1.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: depi-p2-subnet-shared-a}]
+  RtS:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcS
+      Tags: [{Key: Name, Value: depi-p2-rt-shared}]
+  RtSDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwSAttach
+    Properties: {RouteTableId: !Ref RtS, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref IgwS}
+  AssocS:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetS, RouteTableId: !Ref RtS}
+  SgCapture:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: depi-p2-sg-capture
+      GroupDescription: Capture host. Mirrored traffic and ping from VPC-A only.
+      VpcId: !Ref VpcS
+      SecurityGroupIngress:
+        - {IpProtocol: udp, FromPort: 4789, ToPort: 4789, CidrIp: 10.0.0.0/16, Description: Traffic Mirroring (VXLAN)}
+        - {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 10.0.0.0/16, Description: Ping from VPC-A}
+      Tags: [{Key: Name, Value: depi-p2-sg-capture}]
+  CaptureHost:
+    Type: AWS::EC2::Instance
+    DependsOn: IgwSAttach
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.small
+      IamInstanceProfile: !If [CreateRoles, !Ref InstanceProfile, !Ref InstanceProfileName]
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref SubnetS
+          GroupSet: [!Ref SgCapture]
+          AssociatePublicIpAddress: true
+          PrivateIpAddress: 10.1.0.20
+      Tags:
+        - {Key: Name, Value: depi-p2-capture-host}
+        - {Key: Project, Value: DEPI-P2}
+        - {Key: Tier, Value: helper}
+
+  # ---------- VPC peering A <-> S (not transitive: VPC-B can never use it) ----------
+  PeeringAS:
+    Type: AWS::EC2::VPCPeeringConnection
+    Properties:
+      VpcId: !Ref VpcA
+      PeerVpcId: !Ref VpcS
+      Tags: [{Key: Name, Value: depi-p2-pcx-a-s}]
+  RtAppToS:
+    Type: AWS::EC2::Route
+    Properties: {RouteTableId: !Ref RtApp, DestinationCidrBlock: 10.1.0.0/16, VpcPeeringConnectionId: !Ref PeeringAS}
+  RtSToA:
+    Type: AWS::EC2::Route
+    Properties: {RouteTableId: !Ref RtS, DestinationCidrBlock: 10.0.0.0/16, VpcPeeringConnectionId: !Ref PeeringAS}
+
+Outputs:
+  InstanceProfileName:
+    Value: !If [CreateRoles, !Ref InstanceProfile, !Ref InstanceProfileName]
+    Export: {Name: depi-p2-InstanceProfile}
+  VpcAId: {Value: !Ref VpcA, Export: {Name: depi-p2-VpcAId}}
+  VpcBId: {Value: !Ref VpcB, Export: {Name: depi-p2-VpcBId}}
+  VpcSId: {Value: !Ref VpcS, Export: {Name: depi-p2-VpcSId}}
+  SubnetPublicAId: {Value: !Ref SubnetPublicA, Export: {Name: depi-p2-SubnetPublicAId}}
+  SubnetPublicBId: {Value: !Ref SubnetPublicB, Export: {Name: depi-p2-SubnetPublicBId}}
+  SubnetAppAId: {Value: !Ref SubnetAppA, Export: {Name: depi-p2-SubnetAppAId}}
+  SubnetAppBId: {Value: !Ref SubnetAppB, Export: {Name: depi-p2-SubnetAppBId}}
+  SubnetDbAId: {Value: !Ref SubnetDbA, Export: {Name: depi-p2-SubnetDbAId}}
+  SubnetDbBId: {Value: !Ref SubnetDbB, Export: {Name: depi-p2-SubnetDbBId}}
+  SubnetBId: {Value: !Ref SubnetB, Export: {Name: depi-p2-SubnetBId}}
+  RtAppId: {Value: !Ref RtApp, Export: {Name: depi-p2-RtAppId}}
+  RtBId: {Value: !Ref RtB, Export: {Name: depi-p2-RtBId}}
+  SgAlbId: {Value: !Ref SgAlb, Export: {Name: depi-p2-SgAlbId}}
+  SgAppId: {Value: !Ref SgApp, Export: {Name: depi-p2-SgAppId}}
+  SgDbId: {Value: !Ref SgDb, Export: {Name: depi-p2-SgDbId}}
+  SgEndpointId: {Value: !Ref SgEndpoint, Export: {Name: depi-p2-SgEndpointId}}
+  SgIsolationId: {Value: !Ref SgIsolation, Export: {Name: depi-p2-SgIsolationId}}
+  NatInstanceId: {Value: !Ref NatInstance}
+  NatPublicIp: {Value: !Ref NatEip}
+  DevHostId: {Value: !Ref DevHost}
+  CaptureHostId: {Value: !Ref CaptureHost}

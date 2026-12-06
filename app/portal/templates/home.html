@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% set active = "home" %}
+{% block content %}
+<h1>Service overview</h1>
+<p class="sub">Requests for all branches.</p>
+<section class="cards">
+  <div class="card"><div class="k">Open requests</div><div class="v">{{ counts.open }}</div></div>
+  <div class="card"><div class="k">In progress</div><div class="v">{{ counts.in_progress }}</div></div>
+  <div class="card"><div class="k">Resolved</div><div class="v">{{ counts.resolved }}</div></div>
+  <div class="card"><div class="k">Closed</div><div class="v">{{ counts.closed }}</div></div>
+</section>
+<section class="cols">
+  <div class="panel">
+    <h2>Branches</h2>
+    <table>
+      <tr><th>Branch</th><th>Site type</th><th>Network</th></tr>
+      {% for b in branches %}
+      <tr><td>{{ b.name }}</td><td>{{ b.site_type }}</td><td>{{ b.network_cidr }}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+  <div class="panel">
+    <h2>Latest requests</h2>
+    <table>
+      <tr><th>#</th><th>Title</th><th>Status</th></tr>
+      {% for r in latest %}
+      <tr><td>{{ r.request_id }}</td><td>{{ r.title }}</td><td><span class="chip {{ r.status }}">{{ r.status|replace('_', ' ') }}</span></td></tr>
+      {% else %}
+      <tr><td colspan="3">No requests yet.</td></tr>
+      {% endfor %}
+    </table>
+    <p><a class="btn2" href="/requests">View all requests</a></p>
+  </div>
+</section>
+{% endblock %}

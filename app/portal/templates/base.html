@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Branch Services Portal{% endblock %}</title>
+  <link rel="stylesheet" href="/static/portal.css">
+</head>
+<body>
+  <header class="top">
+    <div class="logo">Branch Services Portal</div>
+    <nav>
+      <a href="/" class="{{ 'on' if active == 'home' }}">Home</a>
+      <a href="/requests" class="{{ 'on' if active == 'requests' }}">Requests</a>
+    </nav>
+    <div class="right">Internal demo app · DEPI Project 2</div>
+  </header>
+  <main class="wrap">{% block content %}{% endblock %}</main>
+  <footer class="foot">Request ID {{ g.request_id }} · times are in UTC</footer>
+</body>
+</html>
